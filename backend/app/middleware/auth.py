@@ -17,9 +17,14 @@ import jwt
 from jwt import PyJWKClient
 import httpx
 
+from app.common.tenant_utils import normalize_tenant_id
 from app.config import settings
 
 logger = logging.getLogger(__name__)
+
+
+class TenantMismatchError(Exception):
+    """The request names a tenant other than the one in its token."""
 
 # Cache for JWKS client
 _jwks_client: Optional[PyJWKClient] = None
@@ -84,6 +89,15 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
             payload = await self.validate_token(token)
             request.state.user = payload
             request.state.tenant_id = self.extract_tenant_id(request, payload)
+        except TenantMismatchError:
+            logger.warning(
+                "Tenant header does not match the token's tenant (user=%s)",
+                (request.state.user or {}).get("sub", "unknown"),
+            )
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Tenant does not match the token"}
+            )
         except jwt.ExpiredSignatureError:
             return JSONResponse(
                 status_code=401,
@@ -158,24 +172,40 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
             logger.error(f"JWKS client error: {e}")
             raise jwt.InvalidTokenError("Could not validate token")
 
+    @staticmethod
+    def _normalized(raw) -> Optional[str]:
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        try:
+            return normalize_tenant_id(raw)
+        except ValueError:
+            return None
+
     def extract_tenant_id(self, request: Request, payload: dict) -> Optional[str]:
-        """Extract tenant ID from request or token."""
-        # First try X-Tenant-ID header
-        tenant_id = request.headers.get("X-Tenant-ID")
-        if tenant_id:
-            return tenant_id
+        """The tenant comes from the validated token, never from a header alone.
 
-        # Try to get from token claims
-        # Keycloak can include tenant in resource_access or custom claims
-        resource_access = payload.get("resource_access", {})
-        nekazari_access = resource_access.get("nekazari-api", {})
-        tenant_id = nekazari_access.get("tenant_id")
+        Claims, in the platform's order: ``tenant_id``, legacy ``tenant-id``, then
+        ``resource_access.nekazari-api.tenant_id``. An ``X-Tenant-ID`` header is
+        accepted only when it names that same tenant (after normalization);
+        another tenant raises TenantMismatchError. A token with no tenant gives
+        None (the tenant-scoped routes answer 400).
+        """
+        resource_access = payload.get("resource_access") or {}
+        nekazari_access = resource_access.get("nekazari-api") or {}
+        raw = (
+            payload.get("tenant_id")
+            or payload.get("tenant-id")
+            or (nekazari_access.get("tenant_id") if isinstance(nekazari_access, dict) else None)
+        )
+        token_tenant = self._normalized(raw)
+        if token_tenant is None:
+            return None
 
-        if tenant_id:
-            return tenant_id
-
-        # Try custom claim
-        return payload.get("tenant_id")
+        # An empty header names no tenant (as before); any other value must match.
+        header = (request.headers.get("X-Tenant-ID") or "").strip()
+        if header and self._normalized(header) != token_tenant:
+            raise TenantMismatchError()
+        return token_tenant
 
 
 def get_current_user(request: Request) -> dict:
