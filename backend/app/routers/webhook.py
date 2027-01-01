@@ -11,12 +11,14 @@ License: AGPL-3.0
 import logging
 import hmac
 import hashlib
-from fastapi import APIRouter, Request, HTTPException, Header
+from fastapi import APIRouter, Depends, Request, HTTPException, Header
 from pydantic import BaseModel
 from typing import Optional, Any
 from datetime import datetime
+from fastapi.responses import JSONResponse
 
 from app.config import settings
+from app.middleware.auth import get_current_tenant
 from app.services.ngsi_sync import NgsildSyncService
 from app.services.n8n_integration import N8NIntegration
 
@@ -157,7 +159,10 @@ async def handle_n8n_webhook(
 
 
 @router.post("/odoo")
-async def handle_odoo_webhook(request: Request):
+async def handle_odoo_webhook(
+    request: Request,
+    tenant_id: str = Depends(get_current_tenant),
+):
     """
     Handle webhooks from Odoo.
 
@@ -173,11 +178,13 @@ async def handle_odoo_webhook(request: Request):
         record_id = body.get("record_id")
         tenant_db = body.get("database")
 
-        # Extract tenant ID from database name (format: nkz_odoo_{tenant_id})
-        tenant_id = tenant_db.replace("nkz_odoo_", "") if tenant_db else None
-
-        if not tenant_id:
-            return {"status": "ignored", "reason": "unknown_tenant"}
+        # The tenant is the caller's (validated token); a database naming another
+        # tenant's ERP is refused rather than synced.
+        if tenant_db is not None and tenant_db != f"nkz_odoo_{tenant_id}":
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Database does not belong to the caller's tenant"},
+            )
 
         # Handle different events
         if event == "record.create" or event == "record.write":
